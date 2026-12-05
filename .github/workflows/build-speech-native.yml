@@ -1,0 +1,269 @@
+name: build-speech-native
+
+# 云编译 ZUI 语音互转原生库（sherpa-onnx 固定 v2.0.2），并自动检测能不能用。
+#
+# 产物（Artifacts）：
+#   zui-speech-android-arm64-v8a   libzui_speech.so   放到 ZUI.Android/Native/arm64-v8a/
+#   zui-speech-windows-x64         zui_speech.dll     放到 ZUI.Desktop/Native/
+#   report-android-arm64-v8a       安卓静态检查报告（无论成败都会上传）
+#   report-windows-x64             电脑端运行检测报告（无论成败都会上传）
+# 检测不通过时，对应的库不会上传，该任务会变红；报告和任务页面的"Summary"里写着原因。
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ZUI.Speech.Native/**'
+      - '.github/workflows/build-speech-native.yml'
+
+env:
+  SHERPA_ONNX_TAG: v2.0.2
+  SHERPA_ONNX_VERSION: 2.0.2
+
+jobs:
+  android-arm64-v8a:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 取本仓库
+        uses: actions/checkout@v4
+
+      - name: 取 sherpa-onnx v2.0.2 源码
+        uses: actions/checkout@v4
+        with:
+          repository: k2-fsa/sherpa-onnx
+          ref: ${{ env.SHERPA_ONNX_TAG }}
+          path: sherpa-onnx-src
+
+      - name: 核对源码版本必须是 2.0.2
+        working-directory: sherpa-onnx-src
+        run: |
+          grep -n 'SHERPA_ONNX_VERSION' CMakeLists.txt | head -3
+          grep -q "\"${SHERPA_ONNX_VERSION}\"" CMakeLists.txt || { echo "::error::源码版本不是 ${SHERPA_ONNX_VERSION}"; exit 1; }
+
+      - name: 并入 zui_speech
+        run: |
+          cp -r ZUI.Speech.Native sherpa-onnx-src/zui-speech
+          printf '\n# ZUI 语音互转封装\nadd_subdirectory(zui-speech)\n' >> sherpa-onnx-src/CMakeLists.txt
+
+      - name: 编译（静态链接 sherpa-onnx 与 onnxruntime，只出一个 so）
+        working-directory: sherpa-onnx-src
+        env:
+          BUILD_SHARED_LIBS: 'OFF'
+          SHERPA_ONNX_ENABLE_C_API: 'ON'
+          SHERPA_ONNX_ENABLE_JNI: 'OFF'
+          SHERPA_ONNX_ENABLE_TTS: 'ON'
+          SHERPA_ONNX_ENABLE_SPEAKER_DIARIZATION: 'OFF'
+          SHERPA_ONNX_ENABLE_BINARY: 'OFF'
+        run: |
+          export ANDROID_NDK="$ANDROID_NDK_LATEST_HOME"
+          echo "NDK: $ANDROID_NDK"
+          bash ./build-android-arm64-v8a.sh
+
+      - name: 检测（静态检查：云端是 x86 机器，跑不了 arm64 的库，所以检查文件本身）
+        working-directory: sherpa-onnx-src
+        run: |
+          SO="$PWD/build-android-arm64-v8a/install/lib/libzui_speech.so"
+          BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          REPORT="$GITHUB_WORKSPACE/report/speech-check-android-arm64-v8a.txt"
+          mkdir -p "$GITHUB_WORKSPACE/report" "$GITHUB_WORKSPACE/out"
+          FAIL=0
+          say()  { echo "$*" | tee -a "$REPORT"; }
+          good() { say "✅ $*"; }
+          bad()  { say "❌ $*"; FAIL=1; }
+          warn() { say "⚠️ $*"; echo "::warning::$*"; }
+
+          : > "$REPORT"
+          say "ZUI 语音原生库 · 安卓静态检查报告（arm64-v8a）"
+          say "============================================================"
+          say "说明：云端是 x86 机器，没法直接运行 arm64 的库。这里检查文件本身是否合格；真机能不能识别/合成，请用软件里的自检页验证。"
+
+          [ -f "$SO" ] && good "产物存在：$(du -h "$SO" | cut -f1)" || { bad "没有生成 libzui_speech.so"; exit 1; }
+          say "SHA256: $(sha256sum "$SO" | cut -d' ' -f1)"
+
+          FT="$(file -b "$SO")"; say "文件类型：$FT"
+          echo "$FT" | grep -q "ARM aarch64" && echo "$FT" | grep -q "shared object" && good "是 arm64 的动态库" || bad "不是 arm64 动态库"
+          echo "$FT" | grep -q "not stripped" && warn "没有去掉调试符号，体积会偏大" || good "已去掉调试符号"
+
+          say ""; say "依赖的系统库（只允许这几个）："
+          NEEDED="$("$BIN/llvm-readelf" -d "$SO" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p')"
+          echo "$NEEDED" | sed 's/^/   /' | tee -a "$REPORT"
+          BADLIB=""
+          for n in $NEEDED; do
+            case "$n" in libc.so|libm.so|libdl.so|liblog.so|libandroid.so) ;; *) BADLIB="$BADLIB $n" ;; esac
+          done
+          [ -z "$BADLIB" ] && good "没有依赖 libonnxruntime.so / libc++_shared.so 等额外库" || bad "依赖了额外的库：$BADLIB（静态链接没有生效）"
+
+          say ""; say "导出的接口："
+          "$BIN/llvm-nm" -D --defined-only "$SO" | awk '{print $3}' | sort > /tmp/exports.txt
+          sed 's/^/   /' /tmp/exports.txt | tee -a "$REPORT"
+          [ "$(grep -c '^zui_' /tmp/exports.txt)" = "16" ] && good "zui_* 接口正好 16 个" || bad "zui_* 接口数量不是 16"
+          grep -v '^zui_' /tmp/exports.txt | grep -q -E 'Sherpa|sherpa|Ort[A-Z]|onnx' && bad "对外导出了 sherpa / onnxruntime 的符号" || good "没有多余的对外符号"
+
+          "$BIN/llvm-nm" -D --undefined-only "$SO" | awk '{print $2}' | sort > /tmp/undef.txt
+          grep -q -E '^(Sherpa|sherpa|Ort[A-Z]|onnx)' /tmp/undef.txt && bad "有未解析的 sherpa / onnxruntime 符号（链接不完整）" || good "没有未解析的内部符号（共 $(wc -l < /tmp/undef.txt) 个都来自系统库）"
+
+          ALIGN_BAD=0
+          for al in $("$BIN/llvm-readelf" -lW "$SO" | awk '/ LOAD /{print $NF}'); do
+            [ $((al)) -ge 16384 ] || ALIGN_BAD=1
+          done
+          [ $ALIGN_BAD -eq 0 ] && good "已按 16 KB 页对齐（Android 15+ 新手机要求）" || warn "没有按 16 KB 页对齐，在使用 16 KB 页的新手机上可能无法加载"
+
+          say "============================================================"
+          if [ $FAIL -eq 0 ]; then say "结论：静态检查全部通过"; else say "结论：静态检查未通过"; fi
+          { echo "## 安卓 arm64-v8a 静态检查"; echo '```'; cat "$REPORT"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          [ $FAIL -eq 0 ] || exit 1
+          cp "$SO" "$GITHUB_WORKSPACE/out/"
+          cp LICENSE "$GITHUB_WORKSPACE/out/LICENSE-sherpa-onnx.txt"
+
+      - name: 上传检测报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-android-arm64-v8a
+          path: report/*
+          if-no-files-found: ignore
+
+      - name: 上传库
+        uses: actions/upload-artifact@v4
+        with:
+          name: zui-speech-android-arm64-v8a
+          path: out/*
+
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: 取本仓库
+        uses: actions/checkout@v4
+
+      - name: 取 sherpa-onnx v2.0.2 源码
+        uses: actions/checkout@v4
+        with:
+          repository: k2-fsa/sherpa-onnx
+          ref: ${{ env.SHERPA_ONNX_TAG }}
+          path: sherpa-onnx-src
+
+      - name: 核对源码版本必须是 2.0.2
+        shell: bash
+        working-directory: sherpa-onnx-src
+        run: |
+          grep -n 'SHERPA_ONNX_VERSION' CMakeLists.txt | head -3
+          grep -q "\"${SHERPA_ONNX_VERSION}\"" CMakeLists.txt || { echo "::error::源码版本不是 ${SHERPA_ONNX_VERSION}"; exit 1; }
+
+      - name: 并入 zui_speech
+        shell: bash
+        run: |
+          cp -r ZUI.Speech.Native sherpa-onnx-src/zui-speech
+          printf '\n# ZUI 语音互转封装\nadd_subdirectory(zui-speech)\n' >> sherpa-onnx-src/CMakeLists.txt
+
+      - name: 准备 MSVC 环境
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: 配置
+        shell: bash
+        working-directory: sherpa-onnx-src
+        run: |
+          mkdir build && cd build
+          cmake .. \
+            -A x64 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DSHERPA_ONNX_USE_STATIC_CRT=ON \
+            -DSHERPA_ONNX_ENABLE_C_API=ON \
+            -DSHERPA_ONNX_ENABLE_TTS=ON \
+            -DSHERPA_ONNX_ENABLE_BINARY=OFF \
+            -DSHERPA_ONNX_ENABLE_PORTAUDIO=OFF \
+            -DSHERPA_ONNX_ENABLE_PYTHON=OFF \
+            -DSHERPA_ONNX_ENABLE_TESTS=OFF \
+            -DSHERPA_ONNX_ENABLE_CHECK=OFF \
+            -DSHERPA_ONNX_ENABLE_SPEAKER_DIARIZATION=OFF \
+            -DCMAKE_INSTALL_PREFIX=./install
+
+      - name: 编译并安装 zui_speech
+        shell: bash
+        working-directory: sherpa-onnx-src/build
+        run: |
+          cmake --build . --config Release --target zui_speech -- -m:2
+          cmake --build . --config Release --target install -- -m:2
+
+      - name: 检测一：检查文件本身（依赖、接口）
+        shell: bash
+        working-directory: sherpa-onnx-src
+        run: |
+          DLL="$PWD/build/install/bin/zui_speech.dll"
+          REPORT="$GITHUB_WORKSPACE/report/speech-check-windows-x64-static.txt"
+          mkdir -p "$GITHUB_WORKSPACE/report" "$GITHUB_WORKSPACE/out"
+          FAIL=0
+          say()  { echo "$*" | tee -a "$REPORT"; }
+          good() { say "✅ $*"; }
+          bad()  { say "❌ $*"; FAIL=1; }
+
+          : > "$REPORT"
+          say "ZUI 语音原生库 · Windows x64 文件检查"
+          say "============================================================"
+          [ -f "$DLL" ] && good "产物存在：$(du -h "$DLL" | cut -f1)" || { bad "没有生成 zui_speech.dll"; exit 1; }
+          say "SHA256: $(sha256sum "$DLL" | cut -d' ' -f1)"
+
+          dumpbin //headers "$DLL" > /tmp/headers.txt
+          grep -q "8664 machine (x64)" /tmp/headers.txt && good "是 64 位（x64）的 dll" || bad "不是 x64 的 dll"
+
+          say ""; say "依赖的 dll："
+          dumpbin //dependents "$DLL" > /tmp/deps.txt
+          sed -n '/Image has the following dependencies/,/Summary/p' /tmp/deps.txt | grep -i '\.dll' | sed 's/^ */   /' | tee -a "$REPORT"
+          grep -i -E 'onnxruntime|vcruntime|msvcp|api-ms-win-crt|ucrtbase' /tmp/deps.txt > /dev/null \
+            && bad "依赖了 onnxruntime.dll 或动态 CRT（静态链接没有生效，会和图片文字识别的 onnxruntime.dll 冲突）" \
+            || good "不依赖 onnxruntime.dll，也不需要装 VC++ 运行库"
+
+          say ""; say "导出的接口："
+          dumpbin //exports "$DLL" > /tmp/exports.txt
+          grep ' zui_' /tmp/exports.txt | awk '{print "   " $NF}' | tee -a "$REPORT"
+          [ "$(grep -c ' zui_' /tmp/exports.txt)" = "16" ] && good "zui_* 接口正好 16 个" || bad "zui_* 接口数量不是 16"
+          [ $FAIL -eq 0 ] || { say "结论：文件检查未通过"; { echo "## Windows x64 文件检查"; echo '```'; cat "$REPORT"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          say "结论：文件检查通过"
+          cp "$DLL" "$GITHUB_WORKSPACE/out/"
+          cp LICENSE "$GITHUB_WORKSPACE/out/LICENSE-sherpa-onnx.txt"
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 检测二：真实运行（加载 dll，用官方模型识别、合成，再把合成的声音识别回来）
+        shell: bash
+        env:
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: 'utf-8'
+        run: |
+          python ZUI.Speech.Native/test/smoke_test.py \
+            --lib "$GITHUB_WORKSPACE/out/zui_speech.dll" \
+            --work "$RUNNER_TEMP/speech-test" \
+            --report "$GITHUB_WORKSPACE/report/speech-check-windows-x64-run.txt"
+
+      - name: 检测报告写进任务摘要
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Windows x64 检测"
+            for f in "$GITHUB_WORKSPACE"/report/*.txt; do
+              [ -f "$f" ] || continue
+              echo "### $(basename "$f")"
+              echo '```'
+              cat "$f"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传检测报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-windows-x64
+          path: report/*
+          if-no-files-found: ignore
+
+      - name: 上传库
+        uses: actions/upload-artifact@v4
+        with:
+          name: zui-speech-windows-x64
+          path: out/*
